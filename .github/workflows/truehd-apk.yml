@@ -1,0 +1,153 @@
+# Builds Nuvio One with Nuvio Arc's TrueHD passthrough engine (main player only).
+# Sources are pinned to the commits the change was prepared against.
+# Both projects are GPL-3.0; the engine is from ysosrs123/NuvioTV-Fork
+# (halibiram / ram130 passthrough work, TrueHD MAT packing ported from Kodi).
+name: TrueHD APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Get Nuvio One
+        uses: actions/checkout@v4
+        with:
+          repository: zoga2o3-ops/Nuvio-One
+          ref: 54951ad0aca957299fea1d38f13b76e08097ff60
+          path: one
+
+      - name: Get Nuvio Arc
+        uses: actions/checkout@v4
+        with:
+          repository: ysosrs123/NuvioTV-Fork
+          ref: b5d115aeedc782fc5251ffb3550a440dc46af5fe
+          path: arc
+
+      - name: Add TrueHD passthrough
+        run: |
+          cat > port.py <<'PY'
+          import pathlib, shutil
+
+          one, arc = pathlib.Path("one"), pathlib.Path("arc")
+          base = pathlib.Path("app/src/main/java/com/nuvio/tv")
+          player = base / "ui/screens/player"
+
+          def replace_once(path, old, new):
+              raw = path.read_bytes().decode("utf-8")
+              crlf = "\r\n" in raw
+              text = raw.replace("\r\n", "\n")
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f"{path.name}: expected 1 match, found {count}: {old[:60]!r}")
+              text = text.replace(old, new)
+              if crlf:
+                  text = text.replace("\n", "\r\n")
+              path.write_bytes(text.encode("utf-8"))
+
+          shutil.copytree(arc / player / "iec", one / player / "iec")
+          for rel in (player / "PassthroughWaterLevelPacer.kt",
+                      base / "core/player/dvmkv/DtsStreamType.java"):
+              shutil.copy(arc / rel, one / rel)
+
+          (one / player / "DirectOpenProbeLock.kt").write_text(
+              "package com.nuvio.tv.ui.screens.player\n\ninternal object DirectOpenProbeLock\n")
+
+          # Arc-only "format check" screen: not part of Nuvio One.
+          replace_once(
+              one / player / "iec/IecPassthroughAudioSink.kt",
+              "        if (com.nuvio.tv.core.formatcheck.FormatCheckSession.active && mode != Mode.FORWARD &&\n"
+              "            iecTrack != null && inputFormat == configuredFormat\n"
+              "        ) {\n"
+              "            return\n"
+              "        }\n",
+              "")
+
+          init = one / player / "PlayerRuntimeControllerInitialization.kt"
+          replace_once(
+              init,
+              "        val playbackSpeedAwareAudioSink = PlaybackSpeedAwareAudioSink(\n"
+              "            sink = AudioSyncTaps.wrapAudioSink(baseAudioSink),\n"
+              "            initialForcePcm = initialForcePcm,\n"
+              "            forcePcmForBluetooth = bluetoothForcePcm\n"
+              "        )\n",
+              """        var speedAwareSink: PlaybackSpeedAwareAudioSink? = null
+                  val mainHandler = Handler(android.os.Looper.getMainLooper())
+                  val reselectAudio: () -> Unit = {
+                      mainHandler.post { speedAwareSink?.notifyAudioProcessingRequirementChanged() }
+                  }
+                  // TrueHD is packed into IEC 61937 by the app; every other format takes the old path.
+                  val trueHdSink = com.nuvio.tv.ui.screens.player.iec.IecPassthroughAudioSink(
+                      sink = AudioSyncTaps.wrapAudioSink(baseAudioSink),
+                      hbrIecEnabled = !forceOpticalPassthrough && !bluetoothForcePcm && !initialForcePcm,
+                      dtsHdIecEnabled = false,
+                      outputRouteKey = { AudioOutputRouteDetector.detect(context)?.key },
+                      onIecBecameReady = reselectAudio,
+                      onIecFailed = reselectAudio,
+                      stallMemory = com.nuvio.tv.ui.screens.player.iec.IecOutputStallWatch.SharedMemory,
+                      trackRelease = com.nuvio.tv.ui.screens.player.iec.IecTrackRelease.shared,
+                      trueHdResumeBlankEnabled = true
+                  )
+                  val playbackSpeedAwareAudioSink = PlaybackSpeedAwareAudioSink(
+                      sink = trueHdSink,
+                      initialForcePcm = initialForcePcm,
+                      forcePcmForBluetooth = bluetoothForcePcm
+                  )
+                  speedAwareSink = playbackSpeedAwareAudioSink
+          """)
+          print("TrueHD engine added")
+          PY
+          python3 -I port.py
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: App keys (optional repository secrets)
+        working-directory: one
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
+        run: |
+          : > local.properties
+          add() { if [ -n "$2" ]; then echo "$1=$2" >> local.properties; fi; }
+          add TMDB_API_KEY "$TMDB_API_KEY"
+          add TRAKT_CLIENT_ID "$TRAKT_CLIENT_ID"
+          add TRAKT_CLIENT_SECRET "$TRAKT_CLIENT_SECRET"
+          add INTRODB_API_URL "https://api.introdb.app/"
+          cp local.properties local.dev.properties
+
+      # Test build: installs next to the existing app, does not replace it.
+      - name: Build APK
+        working-directory: one
+        env:
+          NUVIO_RELEASE_STORE_FILE: ${{ github.workspace }}/one/keystore/livetv-fork.jks
+          NUVIO_RELEASE_KEY_ALIAS: livetv
+          NUVIO_RELEASE_KEY_PASSWORD: livetvfork
+          NUVIO_RELEASE_STORE_PASSWORD: livetvfork
+        run: |
+          for f in app/src/full/res/values*/livetv_app_name.xml; do
+            sed -i 's#>\([^<]*\)</string>#>\1 TrueHD</string>#' "$f"
+          done
+          chmod +x gradlew
+          ./gradlew :app:assembleFullRelease --stacktrace -PlivetvTestBuild=true
+
+      - name: Collect APK
+        run: |
+          mkdir out
+          cp "$(find one/app/build/outputs/apk/full/release -name '*.apk' | head -n 1)" out/Nuvio-One-TrueHD.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nuvio-One-TrueHD
+          path: out/Nuvio-One-TrueHD.apk
+          if-no-files-found: error
